@@ -1,4 +1,6 @@
-# Manual only. Do not add push/schedule triggers.
+# Manual only. Do not add pull_request, pull_request_target, push, or schedule
+# triggers. This workflow runs on a self-hosted runner in a PUBLIC repo, so
+# untrusted fork PR code must never be executed here.
 # Fetches already-cut CC BY *range clips* from a GitHub Release. Never runs yt-dlp.
 # Never set AURUM_YT_TOKEN. Never publish to YouTube.
 # Artifact retention: 1 day.
@@ -22,7 +24,10 @@ permissions:
   actions: write
 jobs:
   preview:
-    runs-on: ubuntu-latest
+    # Defense in depth: workflow_dispatch only, and only on this repository.
+    # Fork pull_request events must never run on the self-hosted runner.
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'Aurum-Transfers/aurum-video-render' }}
+    runs-on: [self-hosted, Linux, X64, aurum]
     timeout-minutes: 90
     steps:
       - name: Checkout
@@ -43,17 +48,47 @@ jobs:
           print("clips", len(clips))
           PY
 
-      - name: Free disk on the runner
+      - name: Free disk on GitHub-hosted runners only
+        if: ${{ runner.environment != 'self-hosted' }}
         run: bash tools/ci/free_disk.sh
 
-      - name: Install ffmpeg, Python deps, Node
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: remotion/package-lock.json
+
+      - name: Ensure ffmpeg, Python deps, and gh
         run: |
-          sudo apt-get update -y
-          sudo apt-get install -y ffmpeg
-          python3 -m pip install -U numpy
+          set -euo pipefail
+          need() { command -v "$1" >/dev/null 2>&1; }
+          if ! need ffmpeg; then
+            if need sudo && sudo -n true 2>/dev/null; then
+              sudo apt-get update -y
+              sudo apt-get install -y ffmpeg
+            else
+              echo "::error::ffmpeg is not on PATH and this runner has no passwordless sudo. Preinstall ffmpeg (libx264 + aac) on the runner."
+              exit 1
+            fi
+          fi
+          if ! need python3; then
+            echo "::error::python3 is not on PATH. Preinstall Python 3 on the runner."
+            exit 1
+          fi
+          if ! need gh; then
+            echo "::error::GitHub CLI (gh) is not on PATH. Preinstall gh on the runner (needed to download release assets)."
+            exit 1
+          fi
+          python3 -m pip install -U --user numpy
+          if [ -d "$HOME/.local/bin" ]; then
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
           node -v
           npm -v
+          python3 --version
           ffmpeg -version | head -2
+          gh --version | head -1
           df -h
 
       - name: Install Remotion deps and Chrome headless
